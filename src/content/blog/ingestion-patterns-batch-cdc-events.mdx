@@ -1,0 +1,246 @@
+---
+title: 'Ingestion Patterns: Batch, Micro-batch, CDC & Events — and How Each Fails'
+description: 'How data enters a platform: batch extracts, micro-batch files, change data capture and events — the failure modes of each, and how to land data safely.'
+pubDate: 2026-11-22
+tags: [data-engineering, ingestion, cdc, streaming]
+series: data-engineering
+seriesOrder: 1
+ogImage: /og/ingestion-patterns-batch-cdc-events.png
+---
+
+import Callout from '../../components/mdx/Callout.astro';
+import FAQ from '../../components/mdx/FAQ.astro';
+import IngestionPatterns from '../../components/diagrams/IngestionPatterns.astro';
+import CdcFlow from '../../components/diagrams/CdcFlow.astro';
+
+Ask a data team where their incidents start and the answer is usually the same: at the front door. A source system added a column. An API started returning HTTP 429 (too many requests) halfway through a load. A retry delivered yesterday's batch twice. A nightly job missed every row that was updated while it ran. By the time anyone notices, the bad data has flowed into dashboards and models.
+
+This is Part 1 of the new [Data Engineering series](/series/data-engineering). The [Data Architecture series](/series/data-architecture) designed the platform; this series is about building and running what flows through it — starting with how data gets in.
+
+<Callout type="key" title="The short answer">
+**Pick the pattern per source, not per platform:** change data capture (CDC) for operational databases, events for application behavior, batch or API extracts for SaaS and files. Whatever the pattern, **land data the same way**: raw, append-only and replayable in a bronze layer, with metadata about where and when each row came from. Then make every load **idempotent** — safe to run twice — and derive current state downstream. Design for schema changes, late and duplicate data, deletes and backfills from day one; they are not edge cases, they are Tuesday.
+</Callout>
+
+## The four patterns at a glance
+
+<IngestionPatterns />
+
+| | Batch extract | Micro-batch files | Change data capture | Events |
+|---|---|---|---|---|
+| **How it works** | Scheduled full or incremental query or API pull | New files detected and loaded as they arrive | Reads inserts, updates and deletes from the database log | Applications publish facts to a log or queue |
+| **Typical freshness** | Hours to daily | Minutes | Seconds to minutes | Sub-second to seconds |
+| **Load on the source** | Can be heavy (queries against production) | None (files already exported) | Low (reads the log, not the tables) | None (the app publishes) |
+| **Captures deletes?** | Not with incremental queries | Only if the export includes them | Yes | Only if the app emits them |
+| **Typical tools** | dlt, Airbyte, Fivetran, platform connectors, SQL | Auto Loader, Snowpipe, COPY, cloud events | Debezium, Lakeflow Connect, Openflow, Datastream, AWS DMS, Fivetran | Kafka and compatible services, Kinesis, Pub/Sub, Event Hubs |
+| **Classic failure** | Missed updates and deletes | Duplicates and small files | Log retention and schema changes | Dual writes and schema drift |
+
+None of these is "best". A typical platform uses all four: CDC from the core databases, events from the product, batch from SaaS tools, and files from partners.
+
+## Batch extracts: simple, and quietly wrong
+
+Batch is the default because it's easy: query the source on a schedule and load the result. **Full extracts** copy the whole table every time — simple and correct, but expensive and slow as tables grow. **Incremental extracts** fetch only rows changed since the last run, usually with a high-water mark like `updated_at > last_max`.
+
+Incremental batch fails in predictable ways:
+
+- **Missed deletes.** A deleted row never matches `updated_at > …`, so it lives forever downstream.
+- **Missed updates during the run.** Rows updated while the extract is running can fall between two watermarks.
+- **Unreliable timestamps.** `updated_at` columns that aren't updated by every code path, clock differences between servers, or many rows sharing the same timestamp at the boundary.
+- **Backfill pain.** Changing the logic means re-extracting history from a production database.
+
+The fixes are boring and effective: **re-read a small overlap window** on every run (for example, the last hour before the watermark), **merge on the primary key** so overlaps don't create duplicates, and run a **periodic full reconciliation** (counts and key comparisons, or a full reload of small tables) to catch deletes and drift. If deletes matter and the source is a database, that's the signal to move to CDC.
+
+## Micro-batch file ingestion
+
+Many sources deliver files: exports from SaaS tools, partner drops, application logs. Modern platforms detect new files in object storage and load them within minutes (Databricks Auto Loader, Snowflake Snowpipe, `COPY` with file tracking, or cloud storage events triggering a job).
+
+What goes wrong:
+
+- **Duplicates.** The same file is re-uploaded under a new name, or a job is retried. Track loaded files by path *and* checksum, and dedupe on a business key downstream.
+- **Partial files.** A job picks up a file that's still being written. Agree on a convention — write to a temporary name, then rename, or publish a manifest or `_SUCCESS` marker.
+- **Small files.** A file every few seconds creates millions of tiny objects. Compact them (Part 3 of the architecture series covers this) or batch them before landing.
+- **Schema surprises.** A new column appears, or a type changes. Decide your schema-evolution policy up front (see below).
+
+## Change data capture: the right default for databases
+
+**Log-based CDC** reads the database's own transaction log — the write-ahead log (WAL) in PostgreSQL, the binlog in MySQL, redo logs in Oracle — and turns every committed insert, update and delete into an event. It has three big advantages over query-based extraction: it captures **deletes**, it captures **every intermediate change in order**, and it puts very little **load on the source**, because it reads the log rather than querying tables.
+
+<CdcFlow />
+
+The open-source reference implementation is [Debezium](https://debezium.io/), whose latest stable line in November 2026 is 3.7 (3.7.1 released November 9, 2026). Debezium runs on Kafka Connect, or standalone as **Debezium Server**, which sends changes to other destinations without needing Kafka at all. Most platforms also offer managed CDC — Databricks Lakeflow Connect, Snowflake Openflow, Google Datastream, AWS DMS, Fivetran and others — which removes the operational work in exchange for less control and per-row or per-volume pricing.
+
+CDC has its own failure modes, and they're worth knowing before production:
+
+- **Log retention.** On PostgreSQL, a CDC replication slot keeps the WAL until the connector has read it. If the connector stops for a weekend, the WAL can grow until the database's disk fills up. Monitor slot lag, and set a maximum retained WAL size where your database version supports it.
+- **The initial snapshot.** CDC starts by copying the existing table, then switches to the log. For large tables this takes hours, and you'll need to re-snapshot after some failures. Use incremental snapshots where your tool supports them, and schedule large ones off-peak.
+- **Schema changes.** Added columns usually flow through; renames, type changes and dropped columns break downstream consumers. Use a schema registry or schema history, and agree on rules with source teams.
+- **Ordering.** Changes for the same key must be applied in log order. Parallel loads and retries deliver them out of order, so always keep the **log position** (LSN, binlog offset or SCN) and use it — not arrival time — to decide which change wins.
+- **Deletes and tombstones.** Deletes arrive as events; your downstream logic must apply them, including for privacy erasure requests.
+
+<Callout type="warn" title="CDC exposes your source schema">
+CDC streams the source database's internal tables, with all their quirks. Treat those raw changes as **source-aligned** data: land them in bronze, then build cleaned, documented data products in silver and gold. Don't let dashboards or other teams depend directly on another service's internal tables — that's the coupling data contracts (Architecture Part 7) are meant to prevent.
+</Callout>
+
+## Events: capturing intent, not just state
+
+CDC tells you *what changed* in a table. **Events** tell you *what happened* in the business: `OrderPlaced`, `PaymentFailed`, `ItemAddedToCart`. Applications publish them to a durable log such as Kafka or a cloud equivalent, and the data platform consumes them like any other subscriber.
+
+Events are ideal for product analytics, user behavior and real-time use cases, and they carry context a table change can't (which button, which experiment, which device). Two pitfalls dominate:
+
+- **The dual-write problem.** If a service writes to its database *and* publishes an event as two separate steps, one can succeed while the other fails, and the two drift apart. The standard fix is the **transactional outbox**: the service writes the event to an `outbox` table in the same database transaction as the business change, and CDC publishes the outbox rows. One commit, both records, guaranteed.
+- **Schema drift.** Events are an API. Register schemas (Avro, Protobuf or JSON Schema) in a schema registry, enforce compatibility rules (for example, only add optional fields), and version breaking changes as new event types.
+
+Streaming transport, partitions and processing are the subject of the next part of this series.
+
+## SaaS and APIs: buy the boring connectors
+
+Pulling data from SaaS tools — CRM, billing, ad platforms, support desks — is mostly about handling other people's APIs: pagination, rate limits, authentication, incremental cursors and endpoints that change without notice. That's undifferentiated work, so lean on connectors:
+
+| Option | Examples | Good fit |
+|---|---|---|
+| **Managed ELT services** | Fivetran (merged with dbt Labs in 2026), platform-native connectors in Databricks, Snowflake, Fabric and Google Cloud | Popular SaaS sources, small teams, predictable maintenance |
+| **Open-source frameworks** | dlt (Apache 2.0 Python library), Airbyte (source-available under the Elastic License), Meltano and Singer taps | Custom or niche sources, cost control, running in your own environment |
+| **Custom code** | Your own Python or SQL jobs | Internal APIs and sources no connector supports |
+
+Whichever you use, build in the API basics: **respect rate limits** with exponential backoff and jitter on HTTP 429 and 5xx responses; **checkpoint the cursor** after each page so a failure resumes rather than restarts; **validate row counts** against what the API reports; and **alert on schema changes** rather than silently dropping new fields.
+
+## The landing contract: how every pattern should land
+
+The patterns differ; the landing should not. A consistent contract for bronze makes every downstream step simpler:
+
+1. **Append-only and raw.** Store what you received, unchanged, in open tables. Never update bronze in place.
+2. **Metadata on every row.** At minimum: source system, ingestion timestamp, batch or file ID, and — for CDC — operation type and log position.
+3. **Idempotent loads.** Running the same load twice must not change the result downstream. Use deterministic batch IDs, track processed files and offsets, and derive current state with merges keyed on business keys and ordered by source position.
+4. **An explicit schema-evolution policy.** For example: new columns are added automatically; type changes and removed columns stop the pipeline and page the owner.
+5. **Late and duplicate data are normal.** Dedupe and order in silver; never assume arrival order.
+6. **Replayable for backfills.** Keep enough history in bronze (or in the source log) to rebuild silver when logic changes.
+7. **Observable.** Freshness, row volume, schema changes and error rates per source, with alerts to an owner.
+
+### Try it: rebuild current state from out-of-order, duplicated CDC events
+
+This runs in [DuckDB](https://duckdb.org/) (version 1.1 or later). It loads CDC-style change events into bronze — including a late, out-of-order update and a duplicated retry — and derives the correct current state in silver. Then it replays a batch to prove the result doesn't change.
+
+```sql
+-- cdc_merge.sql  →  run with:  duckdb < cdc_merge.sql   (DuckDB 1.1+)
+
+-- 1) Bronze: raw change events, appended exactly as they arrived.
+--    Real CDC tools (e.g. Debezium) emit op = c (create), u (update) or d (delete), plus a log position.
+CREATE TABLE bronze_customer_changes (
+  customer_id  INTEGER,
+  email        VARCHAR,
+  tier         VARCHAR,
+  op           VARCHAR,     -- 'c', 'u', 'd'
+  lsn          BIGINT,      -- position in the source database's log: the true order of changes
+  _batch_id    VARCHAR,     -- which load delivered this row
+  _ingested_at TIMESTAMP
+);
+
+INSERT INTO bronze_customer_changes VALUES
+  (1, 'ana@example.com',   'free', 'c', 100, 'batch-1', TIMESTAMP '2026-11-20 10:00:00'),
+  (2, 'raj@example.com',   'free', 'c', 101, 'batch-1', TIMESTAMP '2026-11-20 10:00:00'),
+  (1, 'ana@example.com',   'pro',  'u', 105, 'batch-1', TIMESTAMP '2026-11-20 10:00:00'),
+  (3, 'li@example.com',    'free', 'c', 107, 'batch-2', TIMESTAMP '2026-11-20 10:05:00'),
+  (2, 'raj@new-mail.com',  'free', 'u', 108, 'batch-2', TIMESTAMP '2026-11-20 10:05:00'),
+  -- arrives late and out of order: an older change to customer 1
+  (1, 'ana@old-mail.com',  'free', 'u', 103, 'batch-2', TIMESTAMP '2026-11-20 10:05:00'),
+  (3, NULL,                NULL,   'd', 110, 'batch-3', TIMESTAMP '2026-11-20 10:10:00'),
+  -- batch-3 was retried, so its rows were delivered twice
+  (3, NULL,                NULL,   'd', 110, 'batch-3', TIMESTAMP '2026-11-20 10:11:00');
+
+-- 2) Silver: the current state of each customer, rebuilt deterministically from bronze.
+--    Latest change per key wins (by log position, not arrival time); deletes remove the key.
+CREATE OR REPLACE TABLE silver_customers AS
+SELECT customer_id, email, tier, lsn AS last_lsn
+FROM bronze_customer_changes
+QUALIFY row_number() OVER (PARTITION BY customer_id ORDER BY lsn DESC) = 1
+  AND op <> 'd';
+
+SELECT * FROM silver_customers ORDER BY customer_id;
+
+-- 3) Prove it's idempotent: replay batch-2 again (a common retry) and rebuild.
+INSERT INTO bronze_customer_changes
+SELECT * REPLACE (TIMESTAMP '2026-11-20 10:20:00' AS _ingested_at)
+FROM bronze_customer_changes WHERE _batch_id = 'batch-2';
+
+CREATE OR REPLACE TABLE silver_customers AS
+SELECT customer_id, email, tier, lsn AS last_lsn
+FROM bronze_customer_changes
+QUALIFY row_number() OVER (PARTITION BY customer_id ORDER BY lsn DESC) = 1
+  AND op <> 'd';
+
+SELECT * FROM silver_customers ORDER BY customer_id;   -- same two rows as before
+```
+
+Both `SELECT`s return the same two rows: customer 1 on the **pro** tier with `ana@example.com`, and customer 2 with the new email. Customer 3 is gone because it was deleted. If you had ordered by arrival time instead of log position, the late event would have overwritten customer 1 with the old email and the free tier — exactly the kind of silent error that reaches a dashboard.
+
+At scale, the same logic runs as an incremental `MERGE` into silver (only keys that changed in the latest batches) rather than a full rebuild — but the rule is identical: order by source position, keep the latest, apply deletes.
+
+## Choosing a pattern per source
+
+| Source | Default pattern | Consider instead when… |
+|---|---|---|
+| Operational database you own | **Log-based CDC** | Tables are tiny or change rarely → batch is simpler |
+| Operational database you don't control | Managed CDC or **incremental batch with overlap and reconciliation** | You can't get log access → batch, plus periodic full compares for deletes |
+| Your own application behavior | **Events** (with an outbox for state changes) | Only state matters → CDC on the app's database |
+| SaaS tools | **Managed or open-source connectors** | Unusual API or strict cost limits → dlt or custom code |
+| Partner and export files | **Micro-batch file ingestion** | Files arrive daily → plain batch |
+| IoT and high-volume telemetry | **Events** into a streaming log | Readings are only analyzed in daily aggregates → micro-batch files |
+
+Then pick freshness per use case, as in [Architecture Part 6](/blog/batch-streaming-real-time-architectures): many CDC pipelines land changes continuously but only *merge* into silver every 15 minutes or hourly, which keeps cost and small files under control.
+
+## Anti-patterns to avoid
+
+- **Updating bronze in place** — you lose the ability to replay and debug.
+- **Ordering by arrival time** instead of source position.
+- **Incremental batch without reconciliation** — deletes and late updates are silently lost.
+- **Dual writes** from applications instead of a transactional outbox.
+- **Unmonitored CDC replication slots** that grow until the source database runs out of disk.
+- **Retrying APIs without backoff**, turning a rate-limit warning into a ban.
+- **Letting consumers read raw CDC tables** instead of documented silver and gold products.
+
+## Key takeaways
+
+- Choose the pattern **per source**: CDC for databases, events for app behavior, connectors for SaaS, micro-batch for files.
+- **Land everything the same way**: raw, append-only, with source metadata, in bronze.
+- Make loads **idempotent** and derive state by **source order**, not arrival order.
+- Treat **schema changes, deletes, late and duplicate data, and backfills** as normal operating conditions.
+- **Monitor freshness, volume and schema** per source, with an owner for every pipeline.
+
+## Frequently asked questions
+
+<FAQ items={[
+  {
+    "q": "What is the difference between batch ingestion and CDC?",
+    "a": "Batch ingestion periodically queries the source for all rows or for rows changed since the last run. Change data capture (CDC) reads the database's transaction log and turns every insert, update and delete into an event, in order. CDC captures deletes and intermediate changes with little load on the source; incremental batch is simpler but misses deletes and can miss updates without extra reconciliation."
+  },
+  {
+    "q": "When should I use CDC instead of batch?",
+    "a": "Use log-based CDC for operational databases when you need deletes, every change, low source impact or freshness in minutes. Batch remains fine for small or rarely changing tables, sources where you can't get log access, and use cases that only need daily data."
+  },
+  {
+    "q": "What is the difference between CDC and event streaming?",
+    "a": "CDC captures changes to database tables — what the data now looks like. Event streaming captures business facts published by applications — what happened, such as OrderPlaced, with context like device or experiment. Many platforms use both, often combined through the transactional outbox pattern."
+  },
+  {
+    "q": "What is the transactional outbox pattern?",
+    "a": "A way to publish events reliably from a service. Instead of writing to the database and sending an event as two separate steps, the service writes the event into an outbox table in the same database transaction as the business change. A CDC connector then publishes the outbox rows, so the database and the event stream can't drift apart."
+  },
+  {
+    "q": "What does idempotent ingestion mean?",
+    "a": "An idempotent load produces the same result no matter how many times it runs. In practice: land raw data append-only with batch IDs and source positions, track which files or offsets were processed, and derive current state with merges keyed on business keys and ordered by source position, so retries and replays don't create duplicates or wrong values."
+  },
+  {
+    "q": "Should I build or buy data connectors?",
+    "a": "Buy or use open-source connectors for common SaaS sources — the API maintenance is undifferentiated work. Build only for internal APIs or sources no connector supports, and use a framework such as dlt so you get pagination, incremental loading and schema handling without writing them from scratch."
+  }
+]} />
+
+## Up next
+
+**Part 2 — Streaming Foundations: Kafka, Flink & Friends.** We'll go inside the streaming log: partitions, ordering, consumer groups, delivery guarantees, exactly-once processing and stateful stream processing — and when you don't need any of it. Follow along on the [series page](/series/data-engineering), via [RSS](/rss.xml) or by email.
+
+## References and further reading
+
+- Debezium — [project site](https://debezium.io/) and [Debezium 3.7.1.Final release](https://debezium.io/blog/2026/11/09/debezium-3-7-1-final-released/) (November 2026).
+- Techzine — [Fivetran and dbt Labs complete merger](https://www.techzine.eu/news/analytics/141758/fivetran-and-dbt-labs-complete-merger-data-infrastructure-for-reliable-agentic-ai/) (June 2026).
+- Bruin — [Best open-source ELT tools in 2026](https://getbruin.com/blog/best-open-source-elt-tools-2026/), including licence details for dlt, Airbyte and others (vendor blog).
+- From the Data Architecture series: [batch, streaming and real-time](/blog/batch-streaming-real-time-architectures), [open table formats](/blog/open-table-formats-deep-dive) and [data contracts](/blog/data-mesh-data-fabric-in-practice).

@@ -10,7 +10,9 @@ const featured = posts.find((p) => p.data.featured) ?? posts[0];
 const latest = posts.filter((p) => p.id !== featured?.id).slice(0, 6);
 const counts = new Map<string, number>();
 posts.forEach((p) => p.data.tags.forEach((t) => counts.set(t, (counts.get(t) ?? 0) + 1)));
-const da = SERIES[0];
+// Feature the series that has the most recent post (falls back to the first series).
+const latestSeriesSlug = [...posts].filter((p) => p.data.series).sort((a, b) => b.data.pubDate.valueOf() - a.data.pubDate.valueOf())[0]?.data.series;
+const da = SERIES.find((s) => s.slug === latestSeriesSlug) ?? SERIES[0];
 const daPublished = new Set(posts.filter((p) => p.data.series === da.slug).map((p) => p.data.seriesOrder));
 
 const layers = [
@@ -27,12 +29,12 @@ const layers = [
   <section class="hero">
     <div class="container hero-grid">
       <div class="hero-copy">
-        <p class="kicker"><span class="dot"></span> New series · Data Architecture</p>
+        <p class="kicker"><span class="dot"></span> New series · {da.title}</p>
         <h1>Understand the <span class="grad">data &amp; AI stack</span>, end to end.</h1>
         <p class="sub">{SITE.description}</p>
         <div class="cta">
-          {featured && <a class="btn primary" href={`/blog/${featured.id}`}>Read the latest deep dive →</a>}
-          <a class="btn" href="/series/data-architecture">View the roadmap</a>
+          {posts[0] && <a class="btn primary" href={`/blog/${posts[0].id}`}>Read the latest deep dive →</a>}
+          <a class="btn" href={`/series/${da.slug}`}>View the roadmap</a>
         </div>
         <div class="author">
           <span class="avatar" aria-hidden="true">{SITE.author[0]}</span>

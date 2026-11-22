@@ -1,0 +1,40 @@
+---
+import Figure from '../mdx/Figure.astro';
+const steps = [
+  ['Source database', 'commits write the log', 'box', 'WAL · binlog · redo'],
+  ['CDC connector', 'snapshot, then stream', 'box-b', 'Debezium · managed CDC'],
+  ['Transport', 'ordered per key', 'box-w', 'Kafka · or direct'],
+  ['Bronze', 'append every change', 'box-a', 'op · log position · batch'],
+  ['Silver', 'latest state per key', 'box-a', 'merge · apply deletes'],
+];
+const W = 170, G = 19.5, X0 = 16;
+---
+
+<Figure label="Log-based change data capture: the source database writes every commit to its log; a CDC connector takes an initial snapshot and then streams changes from the log; changes travel through an ordered transport such as Kafka or go directly to the lakehouse; bronze appends every change with the operation type, log position and batch; silver keeps the latest state per key by log position and applies deletes. Watch points: log retention on the source, schema changes, and re-snapshots." caption="Figure 2 — Log-based CDC end to end. Order by log position (not arrival time), keep every change in bronze, and derive current state in silver.">
+  <svg viewBox="0 0 960 250" xmlns="http://www.w3.org/2000/svg">
+    <defs><marker id="cdc-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="arrow-a"></path></marker></defs>
+    {steps.map((s, i) => (
+      <g>
+        <rect x={X0 + i * (W + G)} y="20" width={W} height="76" rx="12" class={s[2]}></rect>
+        <text x={X0 + i * (W + G) + W / 2} y="48" text-anchor="middle" class="t" style="font-size:14px">{s[0]}</text>
+        <text x={X0 + i * (W + G) + W / 2} y="67" text-anchor="middle" class="s">{s[1]}</text>
+        <text x={X0 + i * (W + G) + W / 2} y="84" text-anchor="middle" class="s" style="font-size:11px">{s[3]}</text>
+        {i < steps.length - 1 && <line x1={X0 + i * (W + G) + W + 2} y1="58" x2={X0 + (i + 1) * (W + G) - 3} y2="58" class="lna" marker-end="url(#cdc-arr)"></line>}
+      </g>
+    ))}
+    <text x="16" y="130" class="h" style="fill:var(--warn)">WATCH POINTS</text>
+    {[
+      ['Log retention', 'a stalled reader can fill the disk'],
+      ['Schema changes', 'renames and types break consumers'],
+      ['Re-snapshots', 'large, slow, re-send everything'],
+      ['Deletes', 'must arrive as events, not vanish'],
+    ].map((w, i) => (
+      <g>
+        <rect x={16 + i * 236} y="142" width="220" height="62" rx="10" class="box"></rect>
+        <text x={126 + i * 236} y="166" text-anchor="middle" class="t" style="font-size:13px">{w[0]}</text>
+        <text x={126 + i * 236} y="186" text-anchor="middle" class="s" style="font-size:11px">{w[1]}</text>
+      </g>
+    ))}
+    <text x="480" y="234" text-anchor="middle" class="s">Order by log position, not arrival time — retries and parallel loads deliver changes out of order.</text>
+  </svg>
+</Figure>
