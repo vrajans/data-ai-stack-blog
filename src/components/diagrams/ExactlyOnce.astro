@@ -1,0 +1,33 @@
+---
+import Figure from '../mdx/Figure.astro';
+const steps = [
+  ['Source', 'read from offset N', 'box', 'offsets are part of the snapshot'],
+  ['Stateful operator', 'windows · joins · dedupe', 'box-b', 'state saved in the snapshot'],
+  ['Sink', 'pre-commit writes', 'box-a', 'commit only after snapshot completes'],
+];
+const W = 280, G = 44, X0 = 16;
+---
+
+<Figure label="End-to-end exactly-once in a stream processor: on each checkpoint, the source's read offsets, the operators' state and the sink's pending writes are captured together. The sink pre-commits writes and only makes them visible when the checkpoint completes. On failure, the job restarts from the last completed checkpoint: offsets rewind, state is restored, and uncommitted sink writes are discarded, so each input affects the output exactly once." caption="Figure 2 — Exactly-once is an end-to-end property: source offsets, operator state and sink commits move together on each checkpoint. Without a transactional or idempotent sink, you have at-least-once.">
+  <svg viewBox="0 0 960 250" xmlns="http://www.w3.org/2000/svg">
+    <defs><marker id="eo-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="arrow-a"></path></marker></defs>
+    {steps.map((s, i) => (
+      <g>
+        <rect x={X0 + i * (W + G)} y="20" width={W} height="78" rx="12" class={s[2]}></rect>
+        <text x={X0 + i * (W + G) + W / 2} y="50" text-anchor="middle" class="t" style="font-size:14px">{s[0]}</text>
+        <text x={X0 + i * (W + G) + W / 2} y="70" text-anchor="middle" class="s">{s[1]}</text>
+        <text x={X0 + i * (W + G) + W / 2} y="87" text-anchor="middle" class="s" style="font-size:11px">{s[3]}</text>
+        {i < steps.length - 1 && <line x1={X0 + i * (W + G) + W + 3} y1="59" x2={X0 + (i + 1) * (W + G) - 4} y2="59" class="lna" marker-end="url(#eo-arr)"></line>}
+      </g>
+    ))}
+    <rect x="16" y="120" width="928" height="50" rx="12" class="box-w"></rect>
+    <text x="480" y="142" text-anchor="middle" class="t" style="font-size:13.5px">Checkpoint: offsets + state + pending sink writes, saved together (e.g. to object storage)</text>
+    <text x="480" y="160" text-anchor="middle" class="s">on failure → restart from the last completed checkpoint · rewind offsets · restore state · discard uncommitted writes</text>
+    <rect x="16" y="186" width="452" height="50" rx="12" class="box"></rect>
+    <text x="242" y="208" text-anchor="middle" class="t" style="font-size:13px">Transactional sink</text>
+    <text x="242" y="226" text-anchor="middle" class="s">Kafka transactions · two-phase commit · table commits</text>
+    <rect x="492" y="186" width="452" height="50" rx="12" class="box"></rect>
+    <text x="718" y="208" text-anchor="middle" class="t" style="font-size:13px">Idempotent sink</text>
+    <text x="718" y="226" text-anchor="middle" class="s">upsert or merge on a unique key · replays overwrite, not duplicate</text>
+  </svg>
+</Figure>

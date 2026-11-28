@@ -1,0 +1,260 @@
+---
+title: 'Streaming Foundations: Kafka, Flink & Friends — Logs, Partitions and Exactly-Once'
+description: 'How streaming really works: logs, partitions, ordering, consumer groups, delivery guarantees, exactly-once, state and watermarks — and when you need none of it.'
+pubDate: 2026-11-28
+tags: [data-engineering, streaming, apache-kafka, apache-flink]
+series: data-engineering
+seriesOrder: 2
+ogImage: /og/streaming-foundations-kafka-flink.png
+---
+
+import Callout from '../../components/mdx/Callout.astro';
+import FAQ from '../../components/mdx/FAQ.astro';
+import TopicPartitions from '../../components/diagrams/TopicPartitions.astro';
+import ExactlyOnce from '../../components/diagrams/ExactlyOnce.astro';
+
+Streaming has a reputation for being hard, and most of that reputation comes from a handful of concepts that are easy to get subtly wrong: what a partition guarantees, what "exactly-once" actually means, why a consumer suddenly re-reads an hour of data, and how a job decides that a time window is finished.
+
+This is Part 2 of the [Data Engineering series](/series/data-engineering). [Part 1](/blog/ingestion-patterns-batch-cdc-events) covered how data gets into a platform, including CDC and events. This part goes inside the streaming log and the processors that read from it — with Apache Kafka and Apache Flink as the reference points, because most streaming systems in 2026 either are them or speak their language.
+
+<Callout type="key" title="The short answer">
+**A streaming platform is a durable, replayable log, not a queue.** Data is split into **partitions**: the partition is the unit of ordering and parallelism, and the **key** decides which partition a record goes to. Consumers track their own **offsets**, which is why many applications can read — and replay — the same data. The practical default is **at-least-once delivery plus idempotent sinks**; true exactly-once is an end-to-end property that needs checkpointed state and a transactional or idempotent sink. Use a stateful processor such as Flink when you need joins, windows or state over time — and remember that many "real-time" requirements are served perfectly well by micro-batches.
+</Callout>
+
+## The log: the idea everything else builds on
+
+A Kafka **topic** is a named stream of records. Physically, it's split into **partitions**, and each partition is an **append-only log**: new records go on the end and get a sequential number, the **offset**. Records aren't deleted when they're read; they stay until a retention limit (time or size) removes them.
+
+<TopicPartitions />
+
+That design has consequences you can rely on:
+
+- **Replay is built in.** A consumer that crashes, or a new application that needs history, simply starts reading from an earlier offset.
+- **Many independent readers.** Each **consumer group** keeps its own offsets, so your ETL job, fraud model and search indexer read the same topic without affecting each other.
+- **Ordering is per partition, not per topic.** Records in one partition are strictly ordered; across partitions there's no global order.
+
+The platform underneath has changed a lot recently. Kafka 4.0 (March 2025) removed ZooKeeper entirely — clusters now manage their own metadata with KRaft. **Tiered storage**, production-ready since Kafka 3.9, moves older log segments to object storage so long retention doesn't require ever-bigger broker disks. The next step, **diskless topics** that write directly to object storage (KIP-1150), was accepted by the Kafka community in March 2026 but, as of late 2026, isn't yet in an Apache Kafka release; several Kafka-compatible services already offer object-storage-first topics.
+
+## Keys, partitions and ordering
+
+The **key** you put on a record decides its partition (typically `hash(key) mod partitions`). That makes the key the most important design decision in a streaming system:
+
+- **Order follows the key.** If all changes for one customer must be processed in order, key by customer ID. CDC connectors key by primary key for exactly this reason.
+- **Load follows the key, too.** A key with a huge share of traffic — one giant tenant, a `null` key, a default value — creates a **hot partition** that one consumer must handle alone.
+- **Parallelism is capped by partitions.** In a consumer group, each partition is read by at most one consumer. Twelve partitions means at most twelve consumers doing useful work. Plan partition counts for peak load with headroom; increasing them later reshuffles which keys go where, which breaks per-key ordering during the change.
+
+Kafka 4.0 also made the redesigned consumer rebalance protocol (KIP-848) generally available, which makes group membership changes much less disruptive than the old "stop-the-world" rebalances. And for work-queue use cases — where you want many workers to share records without caring about strict order — **share groups** ("Queues for Kafka", KIP-932) became generally available with Kafka 4.2 in 2026.
+
+## Delivery guarantees, honestly
+
+Every streaming system promises one of three delivery semantics. What matters is what happens when something crashes:
+
+| Guarantee | What can go wrong | How it's achieved | When it's acceptable |
+|---|---|---|---|
+| **At-most-once** | Records can be **lost** | Commit offsets *before* processing | Metrics sampling, non-critical telemetry |
+| **At-least-once** | Records can be **duplicated** | Commit offsets *after* processing | The practical default — with idempotent sinks |
+| **Exactly-once** | Neither — if every component cooperates | Checkpointed offsets and state, plus a transactional or idempotent sink | Financial totals, billing, inventory — where duplicates are wrong |
+
+Duplicates under at-least-once come from an unavoidable gap: a consumer processes a batch, writes the results, and crashes *before* committing its offsets. After restart, it reads the batch again. The fix isn't to prevent the replay — it's to make the replay harmless with an **idempotent sink**: upsert or merge on a unique key, so the second write overwrites instead of adding.
+
+On the producer side, Kafka producers have been idempotent by default since Kafka 3.0, which prevents duplicates caused by producer retries. Kafka **transactions** extend this so a processor can write output records and commit its input offsets atomically — the basis of exactly-once *within* Kafka.
+
+**End-to-end exactly-once** — from source to an external system like a lakehouse table or database — needs the processor and the sink to cooperate:
+
+<ExactlyOnce />
+
+Flink does this with **checkpoints**: periodically it saves, consistently, the source offsets, every operator's state and the sink's pending writes. A transactional sink (for example Kafka transactions, or a table format commit) only makes data visible when the checkpoint completes. After a failure, the job rewinds to the last checkpoint and nothing is applied twice. If your sink can't participate, you have at-least-once — and should make the sink idempotent.
+
+<Callout type="warn" title="Exactly-once has a price">
+Transactional sinks only publish data when a checkpoint completes, so output latency is at least the checkpoint interval, and consumers must read with `read_committed` isolation to avoid seeing uncommitted data. For many pipelines, at-least-once plus idempotent upserts gives the same correct result with less latency and complexity.
+</Callout>
+
+## Stream processing: stateless, stateful and time
+
+Reading a topic and writing each record somewhere else is **stateless** processing: filters, format conversions, routing. Anything that needs to remember the past is **stateful**: counts per window, joins between streams, deduplication, sessionization, fraud rules over the last 30 minutes.
+
+Stateful processing raises two questions that batch never has to ask:
+
+1. **Where does the state live, and how does it survive failures?** In Flink, state lives with the operators (in memory or in an embedded store) and is saved in checkpoints, typically to object storage.
+2. **When is a time window finished?** Events arrive late and out of order — a phone reconnects, a partition lags. Processors use **event time** (when it happened) rather than arrival time, and a **watermark** — "I don't expect events older than T anymore" — to decide when a window can be closed. Events behind the watermark are *late*: drop them, route them to a side output, or allow a grace period and update the result. [Architecture Part 6](/blog/batch-streaming-real-time-architectures) covers event time and watermarks in depth.
+
+The main engines in 2026:
+
+| Engine | Model | Good fit |
+|---|---|---|
+| **Apache Flink** | Distributed stateful stream processing; SQL, Table API, DataStream API | Complex stateful pipelines, large scale, exactly-once into many sinks |
+| **Kafka Streams** | Library inside your Java application; state in local stores backed by Kafka | Microservices that transform Kafka data, no separate cluster to run |
+| **Spark Structured Streaming** | Micro-batch, plus a low-latency real-time mode in Spark 4.1 | Teams already on Spark and the lakehouse; unified batch and streaming code |
+| **Streaming databases** | Incrementally maintained SQL views (for example RisingWave, Materialize) | SQL-first teams that want always-fresh query results |
+| **Managed services** | Confluent Cloud for Flink, Amazon Managed Service for Apache Flink, Databricks, cloud dataflow services | Teams that want streaming without operating clusters |
+
+Flink itself keeps moving toward SQL-first usage: Flink 2.3 (June 2026) improved **materialized tables** — declarative tables Flink keeps fresh — added process table functions for converting to and from changelog streams, and made upsert sinks require an explicit `ON CONFLICT` strategy so duplicate-key behavior is a deliberate choice rather than a surprise.
+
+## The platform landscape
+
+"Kafka" now means a protocol as much as a product:
+
+- **Apache Kafka**, self-managed or as a cloud service such as Amazon MSK or Aiven.
+- **Confluent** (Confluent Platform and Confluent Cloud), now part of IBM — the acquisition completed in March 2026.
+- **Kafka-compatible implementations** such as Redpanda, WarpStream, AutoMQ and Azure Event Hubs' Kafka endpoint, several of which store data primarily in object storage to cut cost.
+- **Cloud-native streams** that don't speak the Kafka protocol natively, such as Amazon Kinesis and Google Pub/Sub.
+
+<Callout type="tip" title="Compatible isn't identical">
+Kafka-compatible services re-implement the protocol on different architectures. Before you depend on one, test the features you actually use: transactions and exactly-once, log compaction, consumer group behavior, quotas, latency under load and failure recovery. Pricing models differ just as much — on clouds that charge for cross-zone network traffic, replication between availability zones is often one of the biggest costs of running Kafka yourself.
+</Callout>
+
+## Operating streams: what to watch
+
+Streaming systems fail slowly and then all at once. The signals that matter:
+
+- **Consumer lag** — how far each group is behind the end of each partition. Rising lag is the earliest sign of trouble; alert on lag in *time*, not just record counts.
+- **Hot partitions** — one partition with far more traffic or lag than the others.
+- **Rebalances** — frequent group rebalances stall processing; investigate slow consumers and timeouts.
+- **Under-replicated partitions** — data isn't safely copied to enough brokers.
+- **Poison messages** — a record that always fails processing blocks its partition. Route it to a **dead-letter topic** after a few retries, alert, and keep going.
+- **Checkpoint duration and size** — for stateful jobs, growing checkpoints signal growing state; set state time-to-live where old state isn't needed.
+- **Retention versus replay needs** — make sure topics keep data long enough to recover from your slowest realistic incident (a long weekend, at least).
+
+### Try it: partitions, replays and watermarks in plain SQL
+
+You don't need a Kafka cluster to see the core ideas. This script for [DuckDB](https://duckdb.org/) (version 1.1 or later) simulates a topic with keyed partitions, a consumer crash that replays records, and one-minute event-time windows with a watermark.
+
+```sql
+-- stream_sim.sql  →  run with:  duckdb < stream_sim.sql   (DuckDB 1.1+)
+-- Simulates three streaming ideas in plain SQL: keyed partitions, replay-safe sinks, and watermarks.
+
+-- Orders in the order they ARRIVED at the broker (arrival_seq), each with the time it HAPPENED (event_time)
+CREATE TABLE arrivals AS
+SELECT * FROM (VALUES
+  (1, 'o-1', 'cust-A', TIMESTAMP '2026-11-28 10:00:05', 20.00),
+  (2, 'o-2', 'cust-B', TIMESTAMP '2026-11-28 10:00:20', 35.00),
+  (3, 'o-3', 'cust-A', TIMESTAMP '2026-11-28 10:00:50', 15.00),
+  (4, 'o-4', 'cust-C', TIMESTAMP '2026-11-28 10:01:10', 50.00),
+  (5, 'o-5', 'cust-B', TIMESTAMP '2026-11-28 10:01:40', 10.00),
+  (6, 'o-6', 'cust-A', TIMESTAMP '2026-11-28 10:00:55', 25.00),  -- phone was offline: arrives late
+  (7, 'o-7', 'cust-C', TIMESTAMP '2026-11-28 10:02:15', 40.00),
+  (8, 'o-8', 'cust-B', TIMESTAMP '2026-11-28 10:00:40', 30.00)   -- arrives very late
+) AS t(arrival_seq, order_id, customer_id, event_time, amount);
+
+-- 1) Keyed partitions: the same key always goes to the same partition, so per-key order is kept
+CREATE TABLE topic AS
+SELECT *,
+       hash(customer_id) % 3 AS part,
+       row_number() OVER (PARTITION BY hash(customer_id) % 3 ORDER BY arrival_seq) - 1 AS "offset"
+FROM arrivals;
+
+SELECT customer_id, part, list(order_id ORDER BY "offset") AS orders_in_partition_order
+FROM topic GROUP BY ALL ORDER BY customer_id;
+
+-- 2) At-least-once delivery: the consumer crashed after writing o-4 and o-5 but before committing
+--    its offsets, so those two records are delivered again after restart.
+CREATE TABLE sink_raw AS
+SELECT order_id, amount FROM topic
+UNION ALL
+SELECT order_id, amount FROM topic WHERE order_id IN ('o-4', 'o-5');
+
+SELECT 'naive sum (duplicates counted)' AS method, sum(amount) AS revenue FROM sink_raw
+UNION ALL
+SELECT 'idempotent sink (dedupe on order_id)', sum(amount)
+FROM (SELECT DISTINCT order_id, amount FROM sink_raw);
+
+-- 3) Event-time windows with a watermark: windows close 10 seconds after the latest event time seen.
+--    An order is "too late" if its one-minute window had already closed when it arrived.
+WITH tracked AS (
+  SELECT *,
+         time_bucket(INTERVAL 1 MINUTE, event_time)                         AS window_start,
+         time_bucket(INTERVAL 1 MINUTE, event_time) + INTERVAL 1 MINUTE     AS window_end,
+         max(event_time) OVER (ORDER BY arrival_seq
+                               ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+           - INTERVAL 10 SECOND                                             AS watermark_on_arrival
+  FROM topic
+)
+SELECT window_start,
+       count(*) FILTER (WHERE watermark_on_arrival IS NULL OR window_end > watermark_on_arrival) AS on_time_orders,
+       sum(amount) FILTER (WHERE watermark_on_arrival IS NULL OR window_end > watermark_on_arrival) AS on_time_revenue,
+       list(order_id) FILTER (WHERE window_end <= watermark_on_arrival)  AS too_late_for_window
+FROM tracked
+GROUP BY window_start
+ORDER BY window_start;
+```
+
+What you'll see:
+
+- **Partitions:** every customer's orders sit in one partition, in arrival order — for example customer A's `o-1, o-3, o-6`. (The partition numbers themselves depend on the hash function and can differ between versions.)
+- **Replays:** the naive sum counts **$285** because `o-4` and `o-5` were delivered twice; the idempotent sink, deduplicating on `order_id`, gets the correct **$225**.
+- **Watermarks:** the 10:00 window closes with three on-time orders ($70), and `o-6` and `o-8` arrive after it closed. A real job would drop them, send them to a side output, or — with allowed lateness — emit a corrected result. Which one is right is a business decision, not a technical one.
+
+## When you don't need streaming
+
+Streaming adds always-on infrastructure, on-call load and subtle failure modes. Before building it, check the use case:
+
+| Requirement | Usually enough |
+|---|---|
+| Dashboards refreshed every 15–60 minutes | Micro-batch loads and incremental models |
+| CDC into the lakehouse for analytics | Managed CDC landing continuously, merged into silver on a schedule |
+| Alerts within a few minutes | Frequent micro-batches or a streaming database view |
+| Decisions in seconds or less (fraud, personalization, operations) | **Real streaming** — a log plus a stateful processor |
+| Events shared by many applications | **A streaming log** even if processing is batch |
+
+A useful middle ground: put events and CDC on a log (it decouples producers from consumers and gives you replay), but process most of it in micro-batches. Upgrade individual pipelines to continuous processing only where the latency pays for itself.
+
+## Anti-patterns to avoid
+
+- **Null or skewed keys**, creating hot partitions.
+- **Too few partitions** for future throughput — or thousands of tiny ones "just in case".
+- **Committing offsets before the sink write succeeds** — silent data loss.
+- **Non-idempotent sinks** under at-least-once delivery — silent duplicates.
+- **Processing in arrival time** for business metrics instead of event time.
+- **No dead-letter path**, so one bad record halts a partition.
+- **Retention shorter than your recovery time**, so a long outage becomes permanent data loss.
+- **Streaming everything** when a micro-batch would do.
+
+## Key takeaways
+
+- A streaming platform is a **replayable log**; partitions are the unit of **ordering and parallelism**, and the **key** decides both.
+- Ordering is guaranteed **only within a partition**; choose keys that keep related events together without creating hot spots.
+- **At-least-once plus idempotent sinks** is the practical default; **exactly-once** needs checkpoints and a transactional or idempotent sink end to end.
+- Stateful processing depends on **event time, watermarks and checkpointed state**.
+- Kafka-compatible services differ in architecture and semantics — **test what you use**.
+- Monitor **lag in time**, hot partitions, rebalances and dead letters — and **don't stream what a micro-batch can do**.
+
+## Frequently asked questions
+
+<FAQ items={[
+  {
+    "q": "What is a Kafka partition?",
+    "a": "A partition is one append-only log within a Kafka topic. Each record gets a sequential offset in its partition. The record key decides which partition it goes to, so all records with the same key are stored in order in one partition. Partitions are also the unit of parallelism: in a consumer group, each partition is read by at most one consumer at a time."
+  },
+  {
+    "q": "Does Kafka guarantee message ordering?",
+    "a": "Only within a partition. Records with the same key go to the same partition and are read in the order they were written. There is no global order across partitions, so if order matters for an entity such as a customer or account, use its ID as the record key."
+  },
+  {
+    "q": "What is the difference between at-least-once and exactly-once?",
+    "a": "At-least-once never loses records but may deliver some twice after a failure, because a consumer can process records and crash before committing its offsets. Exactly-once ensures each record affects the output once, which requires checkpointed source offsets and state plus a transactional or idempotent sink. A common practical approach is at-least-once delivery with sinks that upsert on a unique key."
+  },
+  {
+    "q": "Kafka or Flink — which do I need?",
+    "a": "They do different jobs. Kafka (or a compatible service) is the durable log that stores and distributes events. Flink is a stream processor that reads from logs like Kafka and performs stateful work such as joins, windows and aggregations, with exactly-once checkpointing. Many architectures use both; simple transformations can use Kafka Streams or a streaming database instead of Flink."
+  },
+  {
+    "q": "What is a watermark in stream processing?",
+    "a": "A watermark is the processor's estimate that no more events older than a given event time will arrive. It lets the processor close event-time windows and emit results despite late and out-of-order data. Events that arrive behind the watermark are late and can be dropped, sent to a side output, or used to update results within an allowed-lateness period."
+  },
+  {
+    "q": "Do I need real-time streaming for my data platform?",
+    "a": "Often not. Dashboards refreshed every 15 to 60 minutes and most analytics CDC are served well by micro-batches. Real streaming pays off when decisions must be made in seconds — fraud checks, personalization, operational alerts — or when many applications need to share the same events through a log."
+  }
+]} />
+
+## Up next
+
+**Part 3 — Orchestration: Airflow, Dagster & Beyond.** How to schedule and coordinate pipelines: task-based versus asset-based orchestration, dependencies, retries, sensors, and designing for the backfills you'll inevitably need. Follow along on the [series page](/series/data-engineering), via [RSS](/rss.xml) or by email.
+
+## References and further reading
+
+- Apache Flink — [Flink 2.3.0 release announcement](https://flink.apache.org/2026/06/25/apache-flink-2.3.0-release-announcement/) (June 2026).
+- Aiven — [KIP-1150 accepted, and the road ahead](https://aiven.io/blog/kip-1150-accepted-and-the-road-ahead) (March 2026) and Kafka Is Fun — [Tiered storage and diskless topics: what is real](https://kafkaisfun.dev/learn/kafka-4x/tiered-storage-and-diskless-topics-what-is-real).
+- Kai Waehner — [Data streaming trends Q3 2026](https://www.kai-waehner.de/blog/2026/09/21/data-streaming-trends-q3-2026-what-changes-through-2027/).
+- IBM — [IBM completes acquisition of Confluent](https://newsroom.ibm.com/2026-03-17-ibm-completes-acquisition-of-confluent,-making-real-time-data-the-engine-of-enterprise-ai-and-agents) (March 2026).
+- Earlier in this blog: [batch, streaming and real-time architectures](/blog/batch-streaming-real-time-architectures) (event time, watermarks, the streaming lakehouse) and [ingestion patterns](/blog/ingestion-patterns-batch-cdc-events) (CDC, events and the outbox pattern).

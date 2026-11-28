@@ -1,0 +1,58 @@
+---
+import Figure from '../mdx/Figure.astro';
+const parts = [
+  { n: 'Partition 0', keys: 'cust-C …', cells: 6 },
+  { n: 'Partition 1', keys: 'cust-A …', cells: 8 },
+  { n: 'Partition 2', keys: 'cust-B …', cells: 5 },
+];
+---
+
+<Figure label="A topic split into three partitions. Producers send records with a key; the key decides the partition, so all records for one key stay in order in one partition. Each partition is an append-only log with numbered offsets. Consumer group A has three consumers, one per partition; consumer group B reads the same partitions independently with its own offsets." caption="Figure 1 — A topic is a set of append-only logs. The key picks the partition (and so the order); each consumer group tracks its own offsets, so many applications can read — and replay — the same data independently.">
+  <svg viewBox="0 0 960 330" xmlns="http://www.w3.org/2000/svg">
+    <defs><marker id="tp-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="arrow-a"></path></marker></defs>
+    <text x="16" y="22" class="h">PRODUCERS</text>
+    <rect x="16" y="34" width="150" height="70" rx="10" class="box"></rect>
+    <text x="91" y="62" text-anchor="middle" class="t" style="font-size:13px">Order service</text>
+    <text x="91" y="82" text-anchor="middle" class="s">key = customer_id</text>
+    <rect x="16" y="120" width="150" height="70" rx="10" class="box"></rect>
+    <text x="91" y="148" text-anchor="middle" class="t" style="font-size:13px">CDC connector</text>
+    <text x="91" y="168" text-anchor="middle" class="s">key = primary key</text>
+    <text x="91" y="222" text-anchor="middle" class="s">hash(key) → partition</text>
+
+    <text x="200" y="22" class="h">TOPIC "orders" · APPEND-ONLY LOGS</text>
+    {parts.map((p, i) => {
+      const y = 34 + i * 62;
+      return (
+        <g>
+          <text x="200" y={y + 30} class="t" style="font-size:12.5px">{p.n}</text>
+          {Array.from({ length: p.cells }).map((_, j) => (
+            <g>
+              <rect x={288 + j * 40} y={y + 8} width="36" height="34" rx="5" class={j === p.cells - 1 ? 'box-a' : 'box'}></rect>
+              <text x={306 + j * 40} y={y + 30} text-anchor="middle" class="s" style="fill:var(--text)">{j}</text>
+            </g>
+          ))}
+          <text x={296 + p.cells * 40} y={y + 30} class="s">← new</text>
+        </g>
+      );
+    })}
+    <line x1="168" y1="69" x2="196" y2="69" class="lna" marker-end="url(#tp-arr)"></line>
+    <line x1="168" y1="155" x2="196" y2="155" class="lna" marker-end="url(#tp-arr)"></line>
+    <text x="200" y="232" class="s">offsets 0, 1, 2 … · kept by time or size · old segments can tier to object storage</text>
+
+    <text x="680" y="22" class="h">CONSUMER GROUP A · ETL</text>
+    {['consumer 1 → P0', 'consumer 2 → P1', 'consumer 3 → P2'].map((c, i) => (
+      <g>
+        <rect x="680" y={34 + i * 40} width="264" height="32" rx="8" class="box-b"></rect>
+        <text x="812" y={55 + i * 40} text-anchor="middle" class="t tb" style="font-size:12.5px">{c}</text>
+      </g>
+    ))}
+    <text x="680" y="176" class="h">CONSUMER GROUP B · FRAUD</text>
+    <rect x="680" y="188" width="264" height="46" rx="8" class="box-b"></rect>
+    <text x="812" y="208" text-anchor="middle" class="t tb" style="font-size:12.5px">consumer 1 → P0, P1, P2</text>
+    <text x="812" y="225" text-anchor="middle" class="s">own offsets · reads independently</text>
+
+    <rect x="16" y="258" width="928" height="56" rx="12" class="box-w"></rect>
+    <text x="480" y="282" text-anchor="middle" class="t" style="font-size:13px">Order is guaranteed only within a partition · parallelism per group = number of partitions</text>
+    <text x="480" y="301" text-anchor="middle" class="s">choose keys that spread load evenly but keep related events together (customer, account, device)</text>
+  </svg>
+</Figure>
