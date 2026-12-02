@@ -1,0 +1,32 @@
+---
+import Figure from '../mdx/Figure.astro';
+const days = ['Nov 26', 'Nov 27', 'Nov 28', 'Nov 29', 'Nov 30', 'Dec 1'];
+const W = 140, G = 12, X0 = 16;
+---
+
+<Figure label="Data intervals and backfills: each daily partition from November 26 to December 1 is processed by a run that starts after its interval ends — the November 29 partition runs early on November 30. Each run reads and overwrites only its own partition. A backfill re-runs a range of partitions — here November 28 to November 30 after a late correction — and because each run is idempotent, running it again produces the same result." caption="Figure 2 — Each run owns one data interval (here, one day) and runs after that interval ends. Backfills simply re-run a range of intervals — safe only if every run overwrites exactly its own partition.">
+  <svg viewBox="0 0 960 270" xmlns="http://www.w3.org/2000/svg">
+    <text x="16" y="22" class="h">DAILY PARTITIONS (DATA INTERVALS)</text>
+    {days.map((d, i) => {
+      const x = X0 + i * (W + G);
+      const back = i >= 2 && i <= 4;
+      return (
+        <g>
+          <rect x={x} y="34" width={W} height="52" rx="10" class={back ? 'box-w' : 'box-a'}></rect>
+          <text x={x + W / 2} y="57" text-anchor="middle" class="t" style="font-size:13.5px">{d}</text>
+          <text x={x + W / 2} y="75" text-anchor="middle" class="s">{back ? 'backfilled' : 'loaded once'}</text>
+        </g>
+      );
+    })}
+    <text x="16" y="118" class="h">ONE SCHEDULED RUN, ZOOMED IN</text>
+    <rect x="16" y="130" width="452" height="56" rx="10" class="box"></rect>
+    <text x="242" y="153" text-anchor="middle" class="t" style="font-size:13px">Data interval: Nov 29 00:00 → Nov 30 00:00</text>
+    <text x="242" y="172" text-anchor="middle" class="s">what the run reads and overwrites</text>
+    <rect x="492" y="130" width="452" height="56" rx="10" class="box-b"></rect>
+    <text x="718" y="153" text-anchor="middle" class="t tb" style="font-size:13px">Run starts: Nov 30 02:00</text>
+    <text x="718" y="172" text-anchor="middle" class="s">after the interval ends, plus a buffer for late data</text>
+    <rect x="16" y="204" width="928" height="52" rx="12" class="box-w"></rect>
+    <text x="480" y="226" text-anchor="middle" class="t" style="font-size:13px">Backfill Nov 28 – Nov 30 after a late correction</text>
+    <text x="480" y="244" text-anchor="middle" class="s">re-run three intervals · each replaces only its own partition · running it twice changes nothing</text>
+  </svg>
+</Figure>

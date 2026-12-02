@@ -1,0 +1,256 @@
+---
+title: 'Orchestration: Airflow, Dagster & Beyond — Tasks, Assets and Safe Backfills'
+description: 'What an orchestrator should do: task vs asset orchestration, scheduling and data intervals, idempotent backfills, retries — and the 2026 tool landscape.'
+pubDate: 2026-12-02
+tags: [data-engineering, orchestration, apache-airflow, dagster]
+series: data-engineering
+seriesOrder: 3
+ogImage: /og/orchestration-airflow-dagster-beyond.png
+---
+
+import Callout from '../../components/mdx/Callout.astro';
+import FAQ from '../../components/mdx/FAQ.astro';
+import TaskVsAsset from '../../components/diagrams/TaskVsAsset.astro';
+import DataIntervals from '../../components/diagrams/DataIntervals.astro';
+
+Every data platform eventually has a 3 a.m. problem. A job failed, someone re-ran it by hand, and now yesterday's revenue is counted twice. Or a source fixed bad data from last week, and nobody can say which downstream tables need rebuilding. Or one "nightly" pipeline has quietly grown to 400 tasks, and changing anything in it feels dangerous.
+
+Those are orchestration problems. This is Part 3 of the [Data Engineering series](/series/data-engineering): after [ingestion](/blog/ingestion-patterns-batch-cdc-events) and [streaming](/blog/streaming-foundations-kafka-flink), this part covers how pipelines are scheduled, connected, retried and — most importantly — re-run safely.
+
+<Callout type="key" title="The short answer">
+**An orchestrator decides what runs, when, in what order, and what happens when it fails — and it remembers what happened.** The big shift is from **task-based** orchestration ("run these steps at 02:00") to **asset-based** orchestration ("keep these tables fresh and correct"), which every major tool now supports. Whatever tool you pick, the design rules matter more: **every run owns a data interval or partition, overwrites exactly that partition, and never reads `now()`** — which makes retries and backfills safe. Keep heavy compute in your warehouse or engine, retry only transient failures, and treat backfills as a normal operation, not an emergency.
+</Callout>
+
+## What an orchestrator actually does
+
+An orchestrator is a control plane for pipelines. Its job:
+
+- **Scheduling** — on a time schedule, on events (a file landed, a table changed), or on demand.
+- **Dependencies** — run things in the right order, in parallel where possible.
+- **Retries and timeouts** — recover from transient failures automatically, and stop runaway jobs.
+- **State and history** — which runs succeeded, failed, or are still running, with logs.
+- **Backfills** — re-run a range of past intervals after a bug fix or a late correction.
+- **Alerting and visibility** — tell the owner when something is late or broken, and show lineage between pipelines.
+
+What it should **not** do is the heavy lifting. Transformations belong in the warehouse, Spark, or the engine that owns the data; the orchestrator triggers them and records the outcome. Orchestrator workers that pull millions of rows into Python memory are a common source of slow, fragile pipelines.
+
+## Task-based versus asset-based orchestration
+
+<TaskVsAsset />
+
+**Task-based** orchestration models the steps of a pipeline as a directed acyclic graph (DAG) of tasks. The orchestrator knows whether each task succeeded, but not much about the *data*: is `fct_orders` fresh? Which partitions exist? Which dashboards depend on it?
+
+**Asset-based** (or data-aware) orchestration models the *data products* — tables, files, models, dashboards — and the code that produces each one. The orchestrator can then answer data questions: what's stale, which partitions are missing, which checks failed, and what needs to update when an upstream table changes. It also makes cross-team dependencies natural: team B's pipeline depends on team A's *table*, not on the internal tasks of team A's pipeline.
+
+In 2026 the distinction is about emphasis, not tools. Dagster was built around assets; Airflow added data-aware scheduling with *datasets*, renamed them **assets** in Airflow 3.0, and added **asset partitioning** in Airflow 3.2 (April 2026); dbt projects are graphs of models; platform-native orchestrators increasingly schedule tables rather than jobs.
+
+<Callout type="tip" title="A practical hybrid">
+Use assets for the data that other people depend on — gold tables, data products, ML features — and keep tasks for operational steps like sending notifications or calling APIs. Even in a task-based tool, name and document the tables each pipeline produces, so dependencies can be expressed on data rather than on another team's task IDs.
+</Callout>
+
+## Scheduling: time, data and events
+
+Three ways to start a run, often combined:
+
+- **Time-based** (cron): simple and predictable. Watch out for time zones and daylight-saving changes — schedule in UTC unless the business really runs on local time.
+- **Data-aware**: run when an upstream asset is updated (Airflow assets, Dagster auto-materialization, dbt build on upstream changes). This removes guesswork like "wait until 03:00 because the load usually finishes by then".
+- **Event-driven**: run when a file lands, a message arrives or an API calls in — sensors, triggers and webhooks. Useful for irregular sources; make sure a burst of events can't start hundreds of overlapping runs.
+
+### Data intervals: the idea that makes backfills safe
+
+The most important scheduling concept is the **data interval**: each run is responsible for a specific slice of data — say, the day from November 29 00:00 to November 30 00:00 — and it runs *after* that slice is complete.
+
+<DataIntervals />
+
+Airflow exposes this as the run's logical date and data interval (`{{ ds }}`, `data_interval_start`, `data_interval_end`); Dagster expresses it as **partitions** on assets. Either way, the rule is the same: a task computes its slice from the interval it's given, **never from `now()` or "yesterday"**. A task that uses `now()` produces different results depending on when it runs — which makes retries, delays and backfills silently wrong.
+
+## Idempotency: the property that saves your weekends
+
+A task is **idempotent** if running it twice for the same interval gives the same result as running it once. It's the single most valuable property in data engineering, because failures, retries and re-runs are guaranteed to happen.
+
+The standard techniques:
+
+- **Overwrite the partition you own.** Delete-and-insert (or `INSERT OVERWRITE`, or `MERGE` on keys) for exactly the run's interval, in one transaction.
+- **Never blind-append** results to a target table from a retryable task.
+- **Derive everything from the interval and the inputs** — no `now()`, no "latest file in the folder", no random sampling without a seed.
+- **Make side effects deduplicate** — emails, API calls and payments need idempotency keys, or should run in a separate, carefully guarded task.
+
+### Try it: append versus overwrite, then a backfill
+
+This runs in [DuckDB](https://duckdb.org/) (version 1.1 or later). The same daily task is written two ways and retried after a simulated worker failure; then a late correction triggers a backfill over three days.
+
+```sql
+-- idempotent_backfill.sql  →  run with:  duckdb < idempotent_backfill.sql   (DuckDB 1.1+)
+-- The same daily task written two ways: "append" vs "overwrite the partition for the logical date".
+
+CREATE TABLE raw_orders AS
+SELECT * FROM (VALUES
+  (1, DATE '2026-11-28', 120.00), (2, DATE '2026-11-28',  80.00),
+  (3, DATE '2026-11-29', 200.00), (4, DATE '2026-11-29',  50.00),
+  (5, DATE '2026-11-30', 300.00)
+) AS t(order_id, order_date, amount);
+
+CREATE TABLE revenue_append    (day DATE, revenue DECIMAL(12,2));
+CREATE TABLE revenue_overwrite (day DATE, revenue DECIMAL(12,2));
+
+-- A task run for one logical date. In an orchestrator, the date comes from the run's
+-- data interval (e.g. {{ ds }} in Airflow or the partition key in Dagster) — never from now().
+SET VARIABLE run_day = DATE '2026-11-29';
+
+-- Version A: append (looks fine on the first run...)
+INSERT INTO revenue_append
+SELECT order_date, sum(amount) FROM raw_orders WHERE order_date = getvariable('run_day') GROUP BY ALL;
+
+-- Version B: overwrite exactly the partition this run owns, in one transaction
+BEGIN TRANSACTION;
+DELETE FROM revenue_overwrite WHERE day = getvariable('run_day');
+INSERT INTO revenue_overwrite
+SELECT order_date, sum(amount) FROM raw_orders WHERE order_date = getvariable('run_day') GROUP BY ALL;
+COMMIT;
+
+-- The task is retried (a worker died after writing, before reporting success). Run both again:
+INSERT INTO revenue_append
+SELECT order_date, sum(amount) FROM raw_orders WHERE order_date = getvariable('run_day') GROUP BY ALL;
+
+BEGIN TRANSACTION;
+DELETE FROM revenue_overwrite WHERE day = getvariable('run_day');
+INSERT INTO revenue_overwrite
+SELECT order_date, sum(amount) FROM raw_orders WHERE order_date = getvariable('run_day') GROUP BY ALL;
+COMMIT;
+
+SELECT 'append'    AS version, day, revenue FROM revenue_append
+UNION ALL
+SELECT 'overwrite' AS version, day, revenue FROM revenue_overwrite
+ORDER BY version, day;
+
+-- A late correction arrives for 2026-11-28, so we BACKFILL 11-28..11-30.
+-- Each partition is recomputed and replaced; running the backfill twice changes nothing.
+UPDATE raw_orders SET amount = 100.00 WHERE order_id = 2;
+
+SET VARIABLE start_day = DATE '2026-11-28';
+SET VARIABLE end_day   = DATE '2026-11-30';
+
+BEGIN TRANSACTION;
+DELETE FROM revenue_overwrite WHERE day BETWEEN getvariable('start_day') AND getvariable('end_day');
+INSERT INTO revenue_overwrite
+SELECT order_date, sum(amount) FROM raw_orders
+WHERE order_date BETWEEN getvariable('start_day') AND getvariable('end_day')
+GROUP BY ALL;
+COMMIT;
+
+SELECT day, revenue FROM revenue_overwrite ORDER BY day;
+```
+
+After the retry, the **append** table has *two* rows for November 29 — a dashboard summing it would show $500 instead of $250. The **overwrite** table still has exactly one row. The backfill then recomputes November 28 with the corrected amount ($220) and leaves the other days correct; run it again and nothing changes. In a real orchestrator, the backfill is the same task triggered for a range of intervals — which only works because each run owns its partition.
+
+## Retries, timeouts and failure handling
+
+Retries are useful for **transient** failures — network blips, a busy database, an API rate limit — and harmful for **deterministic** ones like a bad query or a schema change, where they only delay the alert. Good defaults:
+
+- **Retry a few times with exponential backoff** (and jitter, so many tasks don't retry in lockstep). For APIs that return HTTP 429 (too many requests), respect the `Retry-After` header.
+- **Fail fast on errors that won't fix themselves** — validation failures, missing columns, permission errors.
+- **Set timeouts on every task** so a hung connection doesn't hold a worker slot for hours.
+- **Protect shared resources** with concurrency limits or pools — five pipelines hitting the same production database at 02:00 is how sources get overloaded.
+- **Alert on lateness, not just failure.** A pipeline that's still "running" at 09:00 is as bad as one that failed; use SLAs or deadline alerts on when data must be ready.
+- **Clean up partial work** so a failed run doesn't leave half-written partitions that a later step reads.
+
+## Structuring pipelines that scale
+
+- **Small, focused pipelines** per domain or data product, connected by assets — not one giant nightly DAG.
+- **Cross-team dependencies on data**, with contracts on the shared tables ([Architecture Part 7](/blog/data-mesh-data-fabric-in-practice)).
+- **Thin orchestration code**: the orchestrator calls SQL models, Spark jobs or containers; business logic lives in versioned, testable code.
+- **Pipelines as code**: in Git, reviewed, tested in CI (at minimum: the definitions load, dependencies resolve, unit tests pass), and deployed through environments.
+- **Secrets in a secrets manager**, never in pipeline code or variables.
+- **Ownership and metadata**: every pipeline and asset has an owner, a description and an alert route.
+
+## The 2026 landscape
+
+| Tool | Model | Notes (late 2026) |
+|---|---|---|
+| **Apache Airflow** | Python-defined DAGs of tasks, plus data-aware assets | The most widely deployed. Airflow 3.0 (April 2025) was a major redesign; 3.2 (April 2026) added asset partitioning; 3.3 (July 2026) added a task state store and experimental Java/Go tasks; 3.4 (November 2026) added task loops, experimental DAGs in other languages and a generally available AI provider for LLM and agent tasks. Managed by Astronomer, Amazon MWAA and Google's Managed Service for Apache Airflow. |
+| **Dagster** | Software-defined assets, partitions, asset checks | Asset-first design; Dagster 1.13 (April 2026) added partition-aware asset checks and AI-assisted development tooling. Prefect announced its acquisition of Dagster Labs in July 2026; Dagster keeps its name and open-source license. |
+| **Prefect** | Python flows and tasks, dynamic workflows | Very Pythonic; good for dynamic, event-driven and ML workloads. |
+| **Kestra** | Declarative YAML flows, language-agnostic | Reached 1.0 in September 2025; popular with teams that prefer configuration over Python. |
+| **Platform-native** | Jobs and task graphs inside the data platform | Databricks Lakeflow Jobs, Snowflake task graphs, Fabric pipelines, AWS Step Functions — simplest when most work lives on one platform. |
+| **dbt** | A graph of SQL models | Not a general orchestrator, but it schedules and orders transformations; usually triggered by one of the above. Part 4 covers it. |
+
+### How to choose
+
+| If… | Consider |
+|---|---|
+| Most work runs on one data platform and pipelines are simple | **Platform-native jobs** — fewer moving parts |
+| You need a broad ecosystem, many integrations and a large hiring pool | **Airflow**, preferably managed |
+| You think in tables and data products, and want lineage and freshness built in | **Dagster** (or Airflow assets) |
+| Workflows are highly dynamic, Python-heavy or ML-focused | **Prefect** |
+| Teams prefer declarative configuration across many languages | **Kestra** |
+
+Run a small proof of concept with one real pipeline — including a failure, a retry and a backfill. How each tool handles those three tells you more than any feature list.
+
+## Orchestrating AI and LLM steps
+
+Pipelines increasingly include LLM calls — classifying tickets, extracting fields from documents, running agents. Orchestrators now support these as ordinary tasks (Airflow 3.4's AI provider, for example), but they need extra care:
+
+- **Retries cost money and may give different answers.** Cache results keyed on inputs, and store the model, prompt version and output alongside each record.
+- **Pin model versions** so a backfill doesn't silently use a different model.
+- **Budget limits per run** so a loop or a large backfill can't run up a surprise bill.
+- **Human approval** for consequential actions, which Airflow and other tools now support natively as a waiting state.
+
+## Anti-patterns to avoid
+
+- **Using `now()` or "yesterday"** inside tasks instead of the run's data interval.
+- **Appending results from retryable tasks.**
+- **One giant DAG** that owns everything and that nobody dares to change.
+- **Heavy data processing on orchestrator workers.**
+- **Retrying deterministic failures** for hours instead of alerting.
+- **Cross-team dependencies on task IDs** instead of on shared, documented tables.
+- **Manual reruns** outside the orchestrator, so its history no longer matches reality.
+
+## Key takeaways
+
+- An orchestrator schedules, orders, retries and **remembers** — it shouldn't do the heavy compute itself.
+- **Asset-based orchestration** models data products, freshness and partitions; task-based models steps. Most teams benefit from assets for shared data.
+- Every run should own a **data interval or partition**, compute it without `now()`, and **overwrite exactly that partition** — which makes retries and **backfills** safe.
+- **Retry transient failures** with backoff, fail fast on deterministic ones, set timeouts, protect shared sources, and alert on lateness.
+- Choose a tool by your platform, team and workload — and test **failure, retry and backfill** before committing.
+
+## Frequently asked questions
+
+<FAQ items={[
+  {
+    "q": "What is data orchestration?",
+    "a": "Data orchestration is coordinating data pipelines: scheduling them, running their steps in the right order, retrying failures, recording what happened and supporting re-runs and backfills. Tools such as Airflow, Dagster, Prefect and Kestra, or platform-native job schedulers, provide this control plane while the actual data processing happens in warehouses, Spark or other engines."
+  },
+  {
+    "q": "What is the difference between task-based and asset-based orchestration?",
+    "a": "Task-based orchestration models the steps of a pipeline and tracks whether each step succeeded. Asset-based orchestration models the data each step produces — tables, files, models — so the orchestrator also knows freshness, partitions, data quality checks and downstream dependencies, and can update assets when their inputs change."
+  },
+  {
+    "q": "Airflow or Dagster — which should I use?",
+    "a": "Airflow has the largest ecosystem and managed offerings, and since Airflow 3 it supports data-aware assets and asset partitioning. Dagster is built around assets, with strong lineage, partitions and asset checks. Choose Airflow for breadth and familiarity, Dagster for an asset-first model; if most work runs on one data platform, its native jobs may be enough."
+  },
+  {
+    "q": "What is a backfill in data engineering?",
+    "a": "A backfill re-runs a pipeline for a range of past intervals — for example after fixing a bug, adding a new column or receiving late corrections. Backfills are safe only when each run is idempotent: it computes its own interval from inputs and overwrites exactly that interval's partition."
+  },
+  {
+    "q": "Why should pipeline tasks avoid using now()?",
+    "a": "A task that uses the current time computes different results depending on when it runs, so retries, delayed runs and backfills produce wrong or inconsistent data. Tasks should use the run's data interval or partition key, which orchestrators such as Airflow and Dagster provide for every run."
+  },
+  {
+    "q": "How many retries should a data pipeline task have?",
+    "a": "Usually a few — for example two to three — with exponential backoff and jitter, for transient failures like network errors or rate limits. Deterministic failures such as invalid SQL or schema changes should fail fast and alert, and every task should have a timeout."
+  }
+]} />
+
+## Up next
+
+**Part 4 — Transformation with SQL: dbt, SQLMesh & Idempotent Pipelines.** Modular SQL models, incremental strategies, testing and CI for data — and what the Fivetran–dbt Labs merger and the new dbt engine mean for teams in 2026. Follow along on the [series page](/series/data-engineering), via [RSS](/rss.xml) or by email.
+
+## References and further reading
+
+- Apache Airflow — [Airflow 3.2.0: data-aware workflows at scale](https://airflow.apache.org/blog/airflow-3.2.0/) (April 2026), [Airflow 3.3.0](https://airflow.apache.org/blog/airflow-3.3.0/) (July 2026) and [Airflow 3.4.0](https://airflow.apache.org/blog/airflow-3.4.0/) (November 2026).
+- AWS — [Amazon MWAA supports Apache Airflow 3.2](https://aws.amazon.com/about-aws/whats-new/2026/04/amazon-mwaa-now-supports-apache-airflow-3-2/) (April 2026).
+- Dagster — [Dagster 1.13](https://dagster.io/blog/dagster-1-13-octopuss-garden) (April 2026) and [Dagster is now part of Prefect](https://dagster.io/prefect).
+- Prefect — [Prefect acquires Dagster Labs](https://www.prefect.io/prefect-acquires-dagster) (July 2026).
+- Kestra — [Kestra 1.0 release](https://kestra.io/blogs/release-1-0) (September 2025).
+- Earlier in this series: [ingestion patterns](/blog/ingestion-patterns-batch-cdc-events) and [streaming foundations](/blog/streaming-foundations-kafka-flink).

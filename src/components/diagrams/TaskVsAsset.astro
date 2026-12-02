@@ -1,0 +1,43 @@
+---
+import Figure from '../mdx/Figure.astro';
+const tasks = ['extract_orders', 'transform_orders', 'load_warehouse', 'refresh_dashboard'];
+const assets = [['raw_orders', 'bronze'], ['stg_orders', 'silver'], ['fct_orders', 'gold'], ['revenue_dashboard', 'consumer']];
+---
+
+<Figure label="Task-based versus asset-based orchestration. Left: a task-based pipeline is a schedule-driven chain of steps — extract orders, transform orders, load warehouse, refresh dashboard — and the orchestrator knows whether steps succeeded. Right: an asset-based graph describes the data each step produces — raw orders, staging orders, fact orders, revenue dashboard — with freshness, partitions and checks per asset, and updates assets when their upstream data changes." caption="Figure 1 — Task-based orchestration models the steps; asset-based orchestration models the data those steps produce. Both run code — the difference is what the orchestrator knows about.">
+  <svg viewBox="0 0 960 330" xmlns="http://www.w3.org/2000/svg">
+    <defs><marker id="tva-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="arrow-a"></path></marker></defs>
+    <rect x="16" y="10" width="452" height="306" rx="14" class="box" style="fill:var(--bg-elev)"></rect>
+    <text x="36" y="40" class="t" style="font-size:15px">Task-based</text>
+    <text x="36" y="60" class="s">"run these steps at 02:00"</text>
+    {tasks.map((t, i) => (
+      <g>
+        <rect x="56" y={80 + i * 52} width="236" height="38" rx="8" class="box"></rect>
+        <text x="174" y={104 + i * 52} text-anchor="middle" class="t" style="font-size:12.5px">{t}</text>
+        {i < tasks.length - 1 && <line x1="174" y1={118 + i * 52} x2="174" y2={130 + i * 52} class="lna" marker-end="url(#tva-arr)"></line>}
+      </g>
+    ))}
+    <text x="310" y="104" class="s" style="fill:var(--text)">knows:</text>
+    <text x="310" y="124" class="s">· did each step succeed?</text>
+    <text x="310" y="144" class="s">· how long did it take?</text>
+    <text x="310" y="164" class="s">· what failed, retry it</text>
+    <text x="36" y="300" class="s">Airflow DAGs · Prefect flows · Kestra flows · cloud schedulers</text>
+
+    <rect x="492" y="10" width="452" height="306" rx="14" class="box-a" style="fill:var(--bg-elev)"></rect>
+    <text x="512" y="40" class="t ta" style="font-size:15px">Asset-based</text>
+    <text x="512" y="60" class="s">"keep these tables fresh and correct"</text>
+    {assets.map((a, i) => (
+      <g>
+        <rect x="532" y={80 + i * 52} width="236" height="38" rx="8" class="box-a"></rect>
+        <text x="650" y={104 + i * 52} text-anchor="middle" class="t ta" style="font-size:12.5px">{a[0]}</text>
+        {i < assets.length - 1 && <line x1="650" y1={118 + i * 52} x2="650" y2={130 + i * 52} class="lna" marker-end="url(#tva-arr)"></line>}
+      </g>
+    ))}
+    <text x="786" y="104" class="s" style="fill:var(--text)">also knows:</text>
+    <text x="786" y="124" class="s">· which data is stale</text>
+    <text x="786" y="144" class="s">· partitions present</text>
+    <text x="786" y="164" class="s">· checks passed?</text>
+    <text x="786" y="184" class="s">· who depends on it</text>
+    <text x="512" y="300" class="s">Dagster assets · Airflow assets · dbt models · Lakeflow</text>
+  </svg>
+</Figure>
